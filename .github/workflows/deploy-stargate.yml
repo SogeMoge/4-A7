@@ -1,0 +1,33 @@
+name: Deploy on Stargate
+
+on:
+  workflow_call:
+    inputs:
+      command:
+        type: string
+        required: true
+    secrets:
+      deploy_host:
+        required: true
+      deploy_key:
+        required: true
+
+jobs:
+  ssh:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run deployment command
+        env:
+          DEPLOY_HOST: ${{ secrets.deploy_host }}
+          DEPLOY_KEY: ${{ secrets.deploy_key }}
+          DEPLOY_COMMAND: ${{ inputs.command }}
+          STARGATE_KNOWN_HOSTS: ${{ vars.STARGATE_SSH_HOST_KEY }}
+        run: |
+          : "${DEPLOY_HOST:?REMOTE_HOST variable is required}"
+          : "${STARGATE_KNOWN_HOSTS:?STARGATE_SSH_HOST_KEY variable is required}"
+          umask 077
+          printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/stargate-key"
+          printf '%s\n' "$STARGATE_KNOWN_HOSTS" > "$RUNNER_TEMP/stargate-known-hosts"
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes \
+            -o HostKeyAlias=stargate -o "UserKnownHostsFile=$RUNNER_TEMP/stargate-known-hosts" \
+            -i "$RUNNER_TEMP/stargate-key" "4a7-ci@$DEPLOY_HOST" "$DEPLOY_COMMAND"
