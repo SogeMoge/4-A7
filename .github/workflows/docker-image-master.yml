@@ -10,10 +10,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build:
+  build_and_deploy:
     runs-on: ubuntu-latest
-    outputs:
-      digest: ${{ steps.image.outputs.digest }}
     steps:
       - name: Checkout repository and submodules
 
@@ -47,11 +45,18 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-  deploy:
-    needs: build
-    uses: ./.github/workflows/deploy-stargate.yml
-    with:
-      command: deploy production ${{ needs.build.outputs.digest }}
-    secrets:
-      deploy_host: ${{ vars.REMOTE_HOST }}
-      deploy_key: ${{ secrets.STARGATE_DEPLOY_KEY }}
+      - name: Deploy on Stargate
+        env:
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+          DEPLOY_KEY: ${{ secrets.STARGATE_DEPLOY_KEY }}
+          DEPLOY_HOST: ${{ secrets.REMOTE_HOST }}
+          STARGATE_KNOWN_HOSTS: ${{ vars.STARGATE_SSH_HOST_KEY }}
+        run: |
+          : "${DEPLOY_HOST:?REMOTE_HOST secret is required}"
+          : "${STARGATE_KNOWN_HOSTS:?STARGATE_SSH_HOST_KEY variable is required}"
+          umask 077
+          printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/stargate-key"
+          printf '%s\n' "$STARGATE_KNOWN_HOSTS" > "$RUNNER_TEMP/stargate-known-hosts"
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes \
+            -o HostKeyAlias=stargate -o "UserKnownHostsFile=$RUNNER_TEMP/stargate-known-hosts" \
+            -i "$RUNNER_TEMP/stargate-key" "4a7-ci@$DEPLOY_HOST" "deploy production $IMAGE_DIGEST"
