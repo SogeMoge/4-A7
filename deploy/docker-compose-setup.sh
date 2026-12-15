@@ -9,9 +9,13 @@ if (( EUID != 0 )); then
     exit 1
 fi
 
+if ! read -r -p 'Enter the existing non-root Linux account for the bot: ' bot_account || [[ -z "$bot_account" ]]; then
+    printf 'A bot account name is required.\n' >&2
+    exit 1
+fi
+
 production=/opt/droids/4-A7/deploy/production
 maintenance=/opt/droids/4-A7-maintenance/deploy/maintenance
-bot_account=sogemoge
 units=(
     "$production/xwsbot.service"
     "$maintenance/xwsbot.maintenance.service"
@@ -25,7 +29,7 @@ for path in "${units[@]}" "$production/docker-compose.yml" "$production/.env" \
     fi
 done
 
-if ! bot_uid=$(id -u "$bot_account") || ! bot_gid=$(id -g "$bot_account") || [[ "$bot_uid" == 0 ]]; then
+if ! bot_uid=$(id -u -- "$bot_account") || ! bot_gid=$(id -g -- "$bot_account") || [[ "$bot_uid" == 0 ]]; then
     printf 'Create the non-root bot account %s before running setup.\n' "$bot_account" >&2
     exit 1
 fi
