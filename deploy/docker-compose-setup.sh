@@ -1,60 +1,90 @@
-# Commands that install docker andallow it to start on system boot
-# based on https://docs.docker.com/engine/install/ubuntu/
-sudo apt-get update
-sudo apt-get install ca-certificates curl
-sudo install -m 0755 -d /etc/apt/keyrings
-sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
-sudo chmod a+r /etc/apt/keyrings/docker.asc
+#!/usr/bin/env bash
+set -euo pipefail
 
-echo \
-    "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu \
-    $(. /etc/os-release && echo "${UBUNTU_CODENAME:-$VERSION_CODENAME}") stable" | \
-    sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
-sudo apt-get update
+# Run on the destination after staging both checkouts and their .env files.
+# Example: sudo bash /opt/droids/4-A7/deploy/docker-compose-setup.sh
 
-sudo apt-get install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+if (( EUID != 0 )); then
+    printf 'Run this script as root or with sudo.\n' >&2
+    exit 1
+fi
 
-sudo service docker start
-sudo service docker status
+if ! read -r -p 'Enter the existing non-root Linux account for the bot: ' bot_account || [[ -z "$bot_account" ]]; then
+    printf 'A bot account name is required.\n' >&2
+    exit 1
+fi
 
-cd /opt/droids/4-A7
-sudo cp deploy/bot/xwsbot.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable xwsbot.service
+production=/opt/droids/4-A7/deploy/production
+maintenance=/opt/droids/4-A7-maintenance/deploy/maintenance
+units=(
+    "$production/xwsbot.service"
+    "$maintenance/xwsbot.maintenance.service"
+)
 
-#========= extra block for github actions automation =========
-# sudo touch /etc/sudoers.d/100_xwing
-# echo "$(whoami) ALL=(ALL) NOPASSWD: /usr/bin/systemctl start xwsbot.service" | sudo EDITOR='tee -a' visudo -f /etc/sudoers.d/100_xwing
-# echo "$(whoami) ALL=(ALL) NOPASSWD: /usr/bin/systemctl stop xwsbot.service" | sudo EDITOR='tee -a' visudo -f /etc/sudoers.d/100_xwing
-# echo "$(whoami) ALL=(ALL) NOPASSWD: /usr/bin/systemctl restart xwsbot.service" | sudo EDITOR='tee -a' visudo -f /etc/sudoers.d/100_xwing
+for path in "${units[@]}" "$production/docker-compose.yml" "$production/.env" \
+    "$maintenance/docker-compose.yml" "$maintenance/.env"; do
+    if [[ ! -f "$path" || ! -r "$path" ]]; then
+        printf 'Missing or unreadable deployment file: %s\n' "$path" >&2
+        exit 1
+    fi
+done
 
-# cat > 51.xwsbot.rules<< EOF
-# polkit.addRule(function(action, subject) {
-#   if (action.id == "org.freedesktop.systemd1.manage-units" &&
-#       (action.lookup("unit") == "xwsbot.service") &&
-#       subject.user == "$(whoami)") {
-#     return polkit.Result.YES;
-#   }
-# });
-# EOF
-# sudo mv 51.xwsbot.rules /etc/polkit-1/rules.d/51.xwsbot.rules
-# sudo systemctl restart polkit.service
+if ! bot_uid=$(id -u -- "$bot_account") || ! bot_gid=$(id -g -- "$bot_account") || [[ "$bot_uid" == 0 ]]; then
+    printf 'Create the non-root bot account %s before running setup.\n' "$bot_account" >&2
+    exit 1
+fi
 
-#========= extra block for github actions automation (maintenance version) =========
-# sudo touch /etc/sudoers.d/101_xwing
-# echo "$(whoami) ALL=(ALL) NOPASSWD: /usr/bin/systemctl start xwsbot.maintenance.service" | sudo EDITOR='tee -a' visudo -f /etc/sudoers.d/101_xwing
-# echo "$(whoami) ALL=(ALL) NOPASSWD: /usr/bin/systemctl stop xwsbot.maintenance.service" | sudo EDITOR='tee -a' visudo -f /etc/sudoers.d/101_xwing
-# echo "$(whoami) ALL=(ALL) NOPASSWD: /usr/bin/systemctl restart xwsbot.maintenance.service" | sudo EDITOR='tee -a' visudo -f /etc/sudoers.d/101_xwing
+for project in "$production" "$maintenance"; do
+    log_path="$project/../../xwsbot.log"
+    if [[ ! -f "$log_path" ]] || ! runuser -u "$bot_account" -- test -w "$log_path"; then
+        printf 'Restore the source log to %s and give %s write access.\n' "$log_path" "$bot_account" >&2
+        exit 1
+    fi
+done
 
+package_installed() {
+    [[ $(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null) == installed ]]
+}
 
-# sudo cat > 51.xwsbot.maintenance.rules<< EOF
-# polkit.addRule(function(action, subject) {
-#   if (action.id == "org.freedesktop.systemd1.manage-units" &&
-#       (action.lookup("unit") == "xwsbot.maintenance.service") &&
-#       subject.user == "$(whoami)") {
-#     return polkit.Result.YES;
-#   }
-# });
-# EOF
-# sudo mv 51.xwsbot.maintenance.rules /etc/polkit-1/rules.d/51.xwsbot.maintenance.rules
-# sudo systemctl restart polkit.service
+if ! docker compose version >/dev/null 2>&1; then
+    source /etc/os-release
+    if [[ "$ID" != ubuntu ]]; then
+        printf 'Install Docker Engine and its Compose plugin for your distribution.\n' >&2
+        exit 1
+    fi
+
+    if package_installed docker.io; then
+        packages=(docker-compose-v2)
+    elif package_installed docker-ce; then
+        packages=(docker-compose-plugin)
+    elif ! command -v docker >/dev/null 2>&1; then
+        packages=(docker.io docker-compose-v2)
+    else
+        printf 'Install the Compose plugin for the existing Docker installation.\n' >&2
+        exit 1
+    fi
+
+    apt-get update
+    apt-get install --no-install-recommends --no-remove "${packages[@]}"
+fi
+
+for project in "$production" "$maintenance"; do
+    (
+        cd "$project"
+        docker compose config --format json | python3 -c '
+import json
+import sys
+
+expected_user = sys.argv[1]
+bot = json.load(sys.stdin)["services"]["xwsbot"]
+if bot.get("user") != expected_user:
+    sys.exit(f"Set XWSBOT_USER={expected_user} in the Compose project .env file.")
+' "$bot_uid:$bot_gid"
+    )
+done
+systemd-analyze verify "${units[@]}"
+
+install -m 0644 "${units[@]}" /etc/systemd/system/
+systemctl daemon-reload
+
+printf 'Both units are installed. Enable and start each unit during its planned cutover.\n'

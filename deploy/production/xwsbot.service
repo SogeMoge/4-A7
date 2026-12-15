@@ -8,6 +8,7 @@ Type=oneshot
 RemainAfterExit=yes
 WorkingDirectory=/opt/droids/4-A7/deploy/production
 ExecStartPre=/bin/bash -c "docker compose -f docker-compose.yml pull"
+ExecStartPre=/bin/bash -c "docker compose -f docker-compose.yml down --volumes"
 ExecStart=/bin/bash -c "docker compose -f docker-compose.yml up --detach"
 ExecStop=/bin/bash -c "docker compose -f docker-compose.yml down"
 TimeoutStartSec=0

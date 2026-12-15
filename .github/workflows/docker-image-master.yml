@@ -56,5 +56,5 @@ jobs:
             git checkout master && git stash && git fetch --all && git reset --hard origin/master
             git submodule update --recursive --remote
             export IMAGE_4A7=$(git log -n 1 --pretty=format:"%H" | cut -c1-8)
-            sed -i -e "s/latest/${IMAGE_4A7}/g" deploy/docker-compose.yml
+            sed -i -e "s/latest/${IMAGE_4A7}/g" deploy/production/docker-compose.yml
             systemctl restart xwsbot.service
