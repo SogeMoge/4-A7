@@ -68,10 +68,26 @@ if ! docker compose version >/dev/null 2>&1; then
     apt-get install --no-install-recommends --no-remove "${packages[@]}"
 fi
 
+install -d -m 0755 /etc/docker
+staging=$(mktemp -d /etc/docker/.4a7-setup.XXXXXX)
+trap 'rm -rf -- "$staging"' EXIT
+
+# Apply the diagnostic limit without modifying the server's Git checkouts.
+cat > "$staging/mongo-diagnostics.compose.yml" <<'EOF'
+services:
+  mongo:
+    command:
+      - mongod
+      - --wiredTigerCacheSizeGB
+      - "0.25"
+      - --setParameter
+      - diagnosticDataCollectionDirectorySizeMB=50
+EOF
+
 for project in "$production" "$maintenance"; do
     (
         cd "$project"
-        docker compose config --format json | python3 -c '
+        docker compose -f docker-compose.yml -f "$staging/mongo-diagnostics.compose.yml" config --format json | python3 -c '
 import json
 import sys
 
@@ -82,9 +98,63 @@ if bot.get("user") != expected_user:
 ' "$bot_uid:$bot_gid"
     )
 done
-systemd-analyze verify "${units[@]}"
+
+docker_config=/etc/docker/daemon.json
+python3 - "$docker_config" "$staging/daemon.json" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+current, candidate = map(Path, sys.argv[1:])
+settings = json.loads(current.read_text()) if current.exists() else {}
+if settings.get("log-driver", "json-file") != "json-file":
+    settings["log-opts"] = {}
+settings["log-driver"] = "json-file"
+settings.setdefault("log-opts", {}).update({"max-size": "10m", "max-file": "3"})
+candidate.write_text(json.dumps(settings, indent=2) + "\n")
+PY
+dockerd --validate --config-file "$staging/daemon.json"
+
+install -d -m 0755 /etc/4-a7 /etc/systemd/journald.conf.d
+install -m 0644 "$staging/mongo-diagnostics.compose.yml" /etc/4-a7/
+cat > "$staging/40-mongo-diagnostics.conf" <<'EOF'
+[Service]
+ExecStart=
+ExecStart=/usr/bin/docker compose -f docker-compose.yml -f /etc/4-a7/mongo-diagnostics.compose.yml up --detach
+EOF
+cat > "$staging/60-stargate-disk-budget.conf" <<'EOF'
+[Journal]
+SystemMaxUse=300M
+SystemKeepFree=2G
+EOF
+install -m 0644 "$staging/60-stargate-disk-budget.conf" /etc/systemd/journald.conf.d/
 
 install -m 0644 "${units[@]}" /etc/systemd/system/
+for unit in "${units[@]}"; do
+    dropin="/etc/systemd/system/${unit##*/}.d"
+    install -d -m 0755 "$dropin"
+    install -m 0644 "$staging/40-mongo-diagnostics.conf" "$dropin/"
+done
+systemd-analyze verify xwsbot.service xwsbot.maintenance.service
 systemctl daemon-reload
+systemctl restart systemd-journald.service
+
+if ! cmp -s "$docker_config" "$staging/daemon.json"; then
+    if [[ -f "$docker_config" ]]; then
+        chmod --reference="$docker_config" "$staging/daemon.json"
+        chown --reference="$docker_config" "$staging/daemon.json"
+    else
+        chmod 0644 "$staging/daemon.json"
+    fi
+    mv -f -- "$staging/daemon.json" "$docker_config"
+    if systemctl is-active --quiet docker.service; then
+        running_containers=$(docker ps --quiet)
+        if [[ -z "$running_containers" ]]; then
+            systemctl restart docker.service
+        else
+            printf 'Docker log defaults are saved. Restart Docker during planned maintenance to activate them for new containers.\n'
+        fi
+    fi
+fi
 
 printf 'Both units are installed. Enable and start each unit during its planned cutover.\n'
