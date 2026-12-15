@@ -51,10 +51,20 @@ jobs:
           username: ${{ secrets.REMOTE_USER }}
           key: ${{ secrets.SSH_PRIVATE_KEY }}
           passphrase: ${{ secrets.SSH_PASSPHRASE }}
+          envs: SHORT_SHA
           script: |
-            cd ${{ vars.REMOTE_TARGET }}
-            git checkout master && git stash && git fetch --all && git reset --hard origin/master
+            set -e
+            cd "${{ vars.REMOTE_TARGET }}"
+            git checkout master
+            git stash
+            git fetch --all
+            git reset --hard origin/master
+            if [ "$(git rev-parse HEAD)" != "${{ github.sha }}" ]; then
+              echo "origin/master does not match the commit built by this run."
+              exit 1
+            fi
             git submodule update --recursive --remote
-            export IMAGE_4A7=$(git log -n 1 --pretty=format:"%H" | cut -c1-8)
-            sed -i -e "s/latest/${IMAGE_4A7}/g" deploy/docker-compose.yml
+            compose_file=deploy/production/docker-compose.yml
+            sed -i -E "s@^([[:space:]]*image:[[:space:]]+docker\.io/sogemoge/4-a7:)(latest|[0-9a-f]{8})\$@\1${SHORT_SHA}@" "$compose_file"
+            grep -Eq "^[[:space:]]*image:[[:space:]]+docker\.io/sogemoge/4-a7:${SHORT_SHA}\$" "$compose_file"
             systemctl restart xwsbot.service
